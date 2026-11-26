@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { PageFlip } from 'page-flip';
+import { BOOK } from '../lib/bookInfo';
 import {
   PageImageCache,
   getPageSize,
@@ -8,13 +9,12 @@ import {
   type OutlineItem,
   type PdfDocument,
 } from '../lib/pdfEngine';
+import UpdateLogModal from './UpdateLogModal';
 
 interface BookViewerProps {
   doc: PdfDocument;
   pageCount: number;
-  fileName: string;
   outline: OutlineItem[];
-  onClose: () => void;
 }
 
 interface BookDims {
@@ -29,66 +29,55 @@ type Orientation = 'portrait' | 'landscape';
 
 const ZOOM_STEPS = [1, 1.25, 1.5, 2, 2.5, 3];
 
-const ODD_RIGHT_KEY = 'ebook-odd-right';
-
 function clampPage(n: number, total: number): number {
   return Math.min(Math.max(1, Math.round(n)), total);
 }
 
-function buildPageElements(
-  pageCount: number,
-  fileName: string,
-  oddRight: boolean,
-): { els: HTMLElement[]; imgs: (HTMLImageElement | null)[] } {
+/**
+ * The PDF's first page is the book cover, so flip page 0 is PDF page 1.
+ * After the cover, spreads run (2,3), (4,5) … like a real book.
+ * The final element is a custom back cover.
+ */
+function buildPageElements(pageCount: number): {
+  els: HTMLElement[];
+  imgs: (HTMLImageElement | null)[];
+} {
   const els: HTMLElement[] = [];
   const imgs: (HTMLImageElement | null)[] = [];
-  const totalFlip = pageCount + 2 + (oddRight ? 1 : 0);
-  for (let i = 0; i < totalFlip; i += 1) {
+
+  for (let i = 0; i <= pageCount; i += 1) {
     const el = document.createElement('div');
-    if (i === 0) {
-      el.className = 'book-page book-page-cover';
-      const inner = document.createElement('div');
-      inner.className = 'cover-inner';
-      const title = document.createElement('p');
-      title.className = 'cover-title';
-      title.textContent = '전자책';
-      const sub = document.createElement('p');
-      sub.className = 'cover-sub';
-      sub.textContent = fileName;
-      inner.append(title, sub);
-      el.appendChild(inner);
-      imgs.push(null);
-    } else if (i === totalFlip - 1) {
+    if (i === pageCount) {
       el.className = 'book-page book-page-back';
       const inner = document.createElement('div');
-      inner.className = 'cover-inner';
-      const sub = document.createElement('p');
-      sub.className = 'cover-sub';
-      sub.textContent = `${pageCount}쪽 · ${fileName}`;
-      inner.appendChild(sub);
+      inner.className = 'cover-inner cover-inner-back';
+      const kicker = document.createElement('p');
+      kicker.className = 'cover-kicker';
+      kicker.textContent = BOOK.school;
+      const title = document.createElement('p');
+      title.className = 'cover-title cover-title-small';
+      title.textContent = BOOK.title;
+      const rule = document.createElement('span');
+      rule.className = 'cover-rule';
+      const meta = document.createElement('p');
+      meta.className = 'cover-meta';
+      meta.textContent = `전체 ${pageCount}쪽 · ${BOOK.program}`;
+      inner.append(kicker, title, rule, meta);
       el.appendChild(inner);
       imgs.push(null);
-    } else if (oddRight && i === 1) {
-      el.className = 'book-page book-page-blank';
-      const caption = document.createElement('span');
-      caption.className = 'blank-caption';
-      caption.textContent = '빈 페이지';
-      el.appendChild(caption);
-      imgs.push(null);
     } else {
-      const pdfPage = oddRight ? i - 1 : i;
       el.className = 'book-page book-page-content';
       const frame = document.createElement('div');
       frame.className = 'page-frame';
       const img = document.createElement('img');
       img.className = 'page-img';
-      img.alt = `${pdfPage}쪽`;
+      img.alt = `${i + 1}쪽`;
       img.draggable = false;
       const loader = document.createElement('div');
       loader.className = 'page-loader';
       const num = document.createElement('span');
       num.className = 'page-num';
-      num.textContent = String(pdfPage);
+      num.textContent = String(i + 1);
       loader.appendChild(num);
       frame.append(img, loader);
       el.appendChild(frame);
@@ -96,13 +85,15 @@ function buildPageElements(
     }
     els.push(el);
   }
+
   return { els, imgs };
 }
 
-export default function BookViewer({ doc, pageCount, fileName, outline, onClose }: BookViewerProps) {
+export default function BookViewer({ doc, pageCount, outline }: BookViewerProps) {
   const viewerRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const hostWrapRef = useRef<HTMLDivElement | null>(null);
+  const bookScaleRef = useRef<HTMLDivElement | null>(null);
 
   const flipRef = useRef<PageFlip | null>(null);
   const imgsRef = useRef<(HTMLImageElement | null)[]>([]);
@@ -119,7 +110,6 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
   const aspectRef = useRef({ width: 595, height: 842 });
   const dimsRef = useRef<BookDims | null>(null);
   const skipZoomEffectRef = useRef(true);
-  const bookOddRightRef = useRef(false);
   const startPdfRef = useRef(0);
 
   const [bookDims, setBookDims] = useState<BookDims | null>(null);
@@ -128,21 +118,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
   const [zoom, setZoom] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pageInput, setPageInput] = useState('');
-  const [oddRight, setOddRight] = useState(() => {
-    try {
-      return localStorage.getItem(ODD_RIGHT_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(ODD_RIGHT_KEY, oddRight ? '1' : '0');
-    } catch {
-      return;
-    }
-  }, [oddRight]);
+  const [logOpen, setLogOpen] = useState(false);
 
   const applyRendered = useCallback((flipIndex: number, url: string) => {
     const img = imgsRef.current[flipIndex];
@@ -157,20 +133,12 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
     preload.src = url;
   }, []);
 
-  const flipToPdfWith = (flipIndex: number, odd: boolean): number | null => {
-    if (odd) {
-      return flipIndex >= 2 ? flipIndex - 1 : null;
-    }
-    return flipIndex >= 1 ? flipIndex : null;
+  const pdfAtFlip = (flipIndex: number): number | null => {
+    if (flipIndex < 0 || flipIndex >= pageCountRef.current) return null;
+    return flipIndex + 1;
   };
 
-  const flipToPdf = (flipIndex: number): number | null =>
-    flipToPdfWith(flipIndex, bookOddRightRef.current);
-
-  const pdfToFlip = (pdfPage: number): number => {
-    if (!bookOddRightRef.current) return pdfPage;
-    return pdfPage + 1;
-  };
+  const flipOfPdf = (pdfPage: number): number => pdfPage - 1;
 
   const processQueue = useCallback(async () => {
     if (processingRef.current) return;
@@ -190,7 +158,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
           if (cancelledRef.current) return;
           cacheRef.current.set(pdfPage, url);
         }
-        applyRendered(pdfToFlip(pdfPage), url);
+        applyRendered(flipOfPdf(pdfPage), url);
       }
     } finally {
       processingRef.current = false;
@@ -200,10 +168,10 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
   const enqueueAround = useCallback(
     (center: number) => {
       const total = pageCountRef.current;
-      const centerPdf = flipToPdf(center) ?? flipToPdf(center + 1) ?? 1;
+      const centerPdf = pdfAtFlip(center) ?? pdfAtFlip(center - 1) ?? pdfAtFlip(center + 1) ?? 1;
       const candidates: number[] = [];
       for (let i = center - 4; i <= center + 4; i += 1) {
-        const pdf = flipToPdf(i);
+        const pdf = pdfAtFlip(i);
         if (pdf !== null && pdf >= 1 && pdf <= total) candidates.push(pdf);
       }
       candidates.sort((a, b) => Math.abs(a - centerPdf) - Math.abs(b - centerPdf));
@@ -214,6 +182,8 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
       }
       void processQueue();
     },
+    // pdfAtFlip is a pure helper over pageCountRef
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [processQueue],
   );
 
@@ -257,11 +227,10 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
     let resizeTimer: number | null = null;
 
     const start = () => {
-      bookOddRightRef.current = oddRight;
-      const totalFlip = pageCountRef.current + 2 + (oddRight ? 1 : 0);
+      const totalFlip = pageCountRef.current + 1;
       const preserve = startPdfRef.current;
       const startFlipIndex =
-        preserve === 0 ? 0 : preserve === -1 ? totalFlip - 1 : oddRight ? preserve + 1 : preserve;
+        preserve === 0 ? 0 : preserve === -1 ? totalFlip - 1 : preserve - 1;
       if (flip) {
         try {
           flip.destroy();
@@ -277,7 +246,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
       dimsRef.current = dims;
       setBookDims(dims);
       setOrientation(dims.portrait ? 'portrait' : 'landscape');
-      const { els, imgs } = buildPageElements(pageCountRef.current, fileName, oddRight);
+      const { els, imgs } = buildPageElements(pageCountRef.current);
       imgsRef.current = imgs;
       const el = document.createElement('div');
       host.appendChild(el);
@@ -301,10 +270,10 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
         setCurrentIndex(idx);
         if (idx === 0) {
           startPdfRef.current = 0;
-        } else if (idx === totalFlip - 1) {
+        } else if (idx >= totalFlip - 1) {
           startPdfRef.current = -1;
         } else {
-          const pdf = flipToPdf(idx);
+          const pdf = pdfAtFlip(idx);
           if (pdf !== null) startPdfRef.current = pdf;
         }
         enqueueAround(idx);
@@ -363,7 +332,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
       queue.length = 0;
       host.innerHTML = '';
     };
-  }, [computeDims, doc, enqueueAround, fileName, oddRight]);
+  }, [computeDims, doc, enqueueAround]);
 
   useEffect(() => {
     zoomRef.current = zoom;
@@ -373,6 +342,19 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
     }
     cacheRef.current.clear();
     enqueueAround(currentIndexRef.current);
+    const frame = window.requestAnimationFrame(() => {
+      const stage = stageRef.current;
+      const book = bookScaleRef.current;
+      if (!stage || !book) return;
+      const stageRect = stage.getBoundingClientRect();
+      const bookRect = book.getBoundingClientRect();
+      const focusX = currentIndexRef.current === 0 ? 0.75 : 0.5;
+      const centerX = bookRect.left - stageRect.left + stage.scrollLeft + bookRect.width * focusX;
+      const centerY = bookRect.top - stageRect.top + stage.scrollTop + bookRect.height * 0.5;
+      stage.scrollLeft = centerX - stage.clientWidth / 2;
+      stage.scrollTop = centerY - stage.clientHeight / 2;
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [zoom, enqueueAround]);
 
   useEffect(() => {
@@ -384,6 +366,8 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
   const goNext = useCallback(() => {
     const flip = flipRef.current;
     if (!flip) return;
+    const last = flip.getOrientation() === 'portrait' ? pageCountRef.current : pageCountRef.current - 1;
+    if (currentIndexRef.current >= last) return;
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduced) flip.turnToNextPage();
     else flip.flipNext('top');
@@ -437,7 +421,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
     const n = Number(pageInput);
     const flip = flipRef.current;
     if (!flip || !Number.isFinite(n)) return;
-    flip.turnToPage(pdfToFlip(clampPage(n, pageCount)));
+    flip.turnToPage(flipOfPdf(clampPage(n, pageCount)));
     setPageInput('');
   };
 
@@ -453,14 +437,17 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
     return flat.slice(0, 100);
   }, [outline]);
 
-  const totalFlipPages = pageCount + 2 + (oddRight ? 1 : 0);
+  const totalFlipPages = pageCount + 1;
+  const lastReachableIndex = orientation === 'portrait' ? pageCount : pageCount - 1;
   const visiblePdfs: number[] = [];
-  if (currentIndex > 0 && currentIndex < totalFlipPages - 1) {
-    const leftPdf = flipToPdfWith(currentIndex, oddRight);
-    if (leftPdf !== null && leftPdf >= 1 && leftPdf <= pageCount) visiblePdfs.push(leftPdf);
+  if (currentIndex === 0) {
+    visiblePdfs.push(1);
+  } else if (currentIndex < totalFlipPages - 1) {
+    const leftPdf = currentIndex + 1;
+    if (leftPdf <= pageCount) visiblePdfs.push(leftPdf);
     if (orientation === 'landscape') {
-      const rightPdf = flipToPdfWith(currentIndex + 1, oddRight);
-      if (rightPdf !== null && rightPdf >= 1 && rightPdf <= pageCount) visiblePdfs.push(rightPdf);
+      const rightPdf = currentIndex + 2;
+      if (rightPdf <= pageCount) visiblePdfs.push(rightPdf);
     }
   }
   let indicator: string;
@@ -469,20 +456,20 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
   } else if (currentIndex >= totalFlipPages - 1) {
     indicator = `뒷표지 · ${pageCount}/${pageCount}쪽`;
   } else if (visiblePdfs.length === 0) {
-    indicator = '빈 페이지';
+    indicator = `뒷표지 · ${pageCount}/${pageCount}쪽`;
   } else if (visiblePdfs.length === 1) {
     indicator = `${visiblePdfs[0]}쪽 / ${pageCount}쪽`;
   } else {
     indicator = `${visiblePdfs[0]}–${visiblePdfs[1]}쪽 / ${pageCount}쪽`;
   }
-  const progress =
-    visiblePdfs.length > 0 ? Math.max(...visiblePdfs) / pageCount : currentIndex <= 0 ? 0 : 1;
+  const progress = visiblePdfs.length > 0 ? Math.max(...visiblePdfs) / pageCount : 1;
 
   return (
     <section className="viewer" ref={viewerRef} aria-label="전자책 보기">
       <header className="viewer-topbar">
         <div className="viewer-title">
-          <span className="viewer-filename">{fileName}</span>
+          <span className="viewer-bookmark" aria-hidden="true" />
+          <span className="viewer-filename">{BOOK.title}</span>
           <span className="viewer-indicator">{indicator}</span>
         </div>
         <div className="viewer-actions">
@@ -504,7 +491,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
             aria-label="다음 페이지"
             title="다음 페이지 (→)"
             onClick={goNext}
-            disabled={currentIndex >= totalFlipPages - 1}
+            disabled={currentIndex >= lastReachableIndex}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">
               <path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -547,15 +534,6 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
           <span className="viewer-divider" aria-hidden="true" />
           <button
             type="button"
-            className={`btn btn-ghost btn-sm${oddRight ? ' toggle-btn-active' : ''}`}
-            aria-pressed={oddRight}
-            title="홀수 페이지를 오른쪽에 배치"
-            onClick={() => setOddRight((v) => !v)}
-          >
-            홀수 페이지 오른쪽
-          </button>
-          <button
-            type="button"
             className="icon-btn"
             aria-label={isFullscreen ? '전체화면 종료' : '전체화면'}
             title={isFullscreen ? '전체화면 종료' : '전체화면'}
@@ -572,8 +550,13 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
             )}
           </button>
           <span className="viewer-divider" aria-hidden="true" />
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
-            새 PDF 열기
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => flipRef.current?.turnToPage(0)}
+            disabled={currentIndex <= 0}
+          >
+            표지로
           </button>
         </div>
       </header>
@@ -586,6 +569,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
         >
           <div
             className="book-scale"
+            ref={bookScaleRef}
             style={{ width: bookDims?.w ?? 100, height: bookDims?.h ?? 100, transform: `scale(${zoom})` }}
           >
             <div className="book-host" ref={hostWrapRef} />
@@ -610,7 +594,7 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
                     style={{ paddingLeft: `${12 + item.depth * 16}px` }}
                     disabled={item.page === null}
                     onClick={() => {
-                      if (item.page) flipRef.current?.turnToPage(pdfToFlip(item.page));
+                      if (item.page) flipRef.current?.turnToPage(flipOfPdf(item.page));
                     }}
                   >
                     {item.title || `제목 없음`}{item.page ? ` · ${item.page}쪽` : ''}
@@ -635,9 +619,20 @@ export default function BookViewer({ doc, pageCount, fileName, outline, onClose 
               이동
             </button>
           </form>
-          <p className="viewer-hint">좌우 화살표 키나 드래그로 넘겨요</p>
+          <div className="viewer-bottom-end">
+            <p className="viewer-hint">좌우 화살표 키나 드래그로 넘겨요</p>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setLogOpen(true)}
+            >
+              업데이트 내역
+            </button>
+          </div>
         </div>
       </footer>
+
+      <UpdateLogModal open={logOpen} onClose={() => setLogOpen(false)} />
     </section>
   );
 }

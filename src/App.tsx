@@ -1,89 +1,91 @@
 import { useCallback, useEffect, useState } from 'react';
 import BookViewer from './components/BookViewer';
-import UploadLanding from './components/UploadLanding';
-import {
-  getOutline,
-  loadPdf,
-  toFriendlyError,
-  validatePdfFile,
-  type OutlineItem,
-  type PdfDocument,
-} from './lib/pdfEngine';
+import { BOOK } from './lib/bookInfo';
+import { loadBookFromUrl, toFriendlyError, type LoadedBook } from './lib/pdfEngine';
 
-type Phase = 'landing' | 'loading' | 'viewer';
+const BOOK_URL = `${import.meta.env.BASE_URL}${BOOK.url}`;
+
+type Phase = 'loading' | 'viewer' | 'error';
 
 export default function App() {
-  const [phase, setPhase] = useState<Phase>('landing');
-  const [doc, setDoc] = useState<PdfDocument | null>(null);
-  const [pageCount, setPageCount] = useState(0);
-  const [outline, setOutline] = useState<OutlineItem[]>([]);
-  const [fileName, setFileName] = useState('');
+  const [phase, setPhase] = useState<Phase>('loading');
+  const [book, setBook] = useState<LoadedBook | null>(null);
+  const [progress, setProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    return () => {
-      void doc?.cleanup();
-    };
-  }, [doc]);
+    let active = true;
 
-  const reset = useCallback(() => {
-    setDoc(null);
-    setPageCount(0);
-    setOutline([]);
-    setFileName('');
+    loadBookFromUrl(BOOK_URL, (ratio) => {
+      if (active) setProgress(ratio);
+    })
+      .then((loaded) => {
+        if (!active) return;
+        setBook(loaded);
+        setPhase('viewer');
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setError(toFriendlyError(err));
+        setPhase('error');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [attempt]);
+
+  const retry = useCallback(() => {
+    setPhase('loading');
     setError(null);
-    setPhase('landing');
+    setProgress(null);
+    setAttempt((n) => n + 1);
   }, []);
 
-  const handleFile = useCallback(
-    async (file: File) => {
-      if (phase === 'loading') return;
-      setError(null);
-      const validationError = validatePdfFile(file);
-      if (validationError) {
-        setError(validationError);
-        return;
-      }
-      setPhase('loading');
-      try {
-        const buffer = await file.arrayBuffer();
-        const loaded = await loadPdf(buffer);
-        let extracted: OutlineItem[] = [];
-        try {
-          extracted = await getOutline(loaded);
-        } catch {
-          extracted = [];
-        }
-        setDoc(loaded);
-        setPageCount(loaded.numPages);
-        setFileName(file.name);
-        setOutline(extracted);
-        setPhase('viewer');
-      } catch (err) {
-        setError(toFriendlyError(err));
-        setPhase('landing');
-      }
-    },
-    [phase],
-  );
+  if (phase === 'viewer' && book) {
+    return <BookViewer doc={book.doc} pageCount={book.pageCount} outline={book.outline} />;
+  }
 
-  if (phase === 'viewer' && doc) {
+  if (phase === 'error') {
     return (
-      <BookViewer
-        doc={doc}
-        pageCount={pageCount}
-        fileName={fileName}
-        outline={outline}
-        onClose={reset}
-      />
+      <main className="loader-screen">
+        <section className="loader-card" role="alert">
+          <p className="loader-kicker">{BOOK.program}</p>
+          <h1 className="loader-title">{BOOK.title}</h1>
+          <p className="loader-message">{error ?? '책을 열지 못했어요.'}</p>
+          <button type="button" className="btn btn-primary btn-pulse btn-lg" onClick={retry}>
+            다시 열기
+          </button>
+        </section>
+      </main>
     );
   }
 
   return (
-    <UploadLanding
-      error={error}
-      loading={phase === 'loading'}
-      onFile={(file) => void handleFile(file)}
-    />
+    <main className="loader-screen">
+      <section className="loader-card" aria-live="polite" aria-busy="true">
+        <p className="loader-kicker">{BOOK.program}</p>
+        <h1 className="loader-title">{BOOK.title}</h1>
+        <p className="loader-author">{BOOK.author}</p>
+        <div
+          className="loader-track"
+          role="progressbar"
+          aria-label="책 불러오는 중"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={progress === null ? undefined : Math.round(progress * 100)}
+        >
+          <div
+            className={`loader-fill${progress === null ? ' loader-fill-waiting' : ''}`}
+            style={progress === null ? undefined : { width: `${Math.round(progress * 100)}%` }}
+          />
+        </div>
+        <p className="loader-status">
+          {progress === null ? '책을 펼치는 중…' : `책을 펼치는 중… ${Math.round(progress * 100)}%`}
+        </p>
+        <p className="loader-meta">{BOOK.period}</p>
+      </section>
+    </main>
   );
 }

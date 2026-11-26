@@ -3,18 +3,7 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 export type PdfDocument = pdfjsLib.PDFDocumentProxy;
 
-export const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024;
-
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
-
-export function validatePdfFile(file: File): string | null {
-  const isPdfType = file.type === 'application/pdf' || file.type === '';
-  const hasPdfExt = file.name.toLowerCase().endsWith('.pdf');
-  if (!isPdfType || !hasPdfExt) return 'PDF 파일만 올릴 수 있어요.';
-  if (file.size === 0) return '파일 내용이 비어 있어요.';
-  if (file.size > MAX_FILE_SIZE_BYTES) return '파일이 100MB보다 커요. 더 작은 PDF를 올려주세요.';
-  return null;
-}
 
 export async function loadPdf(buffer: ArrayBuffer): Promise<PdfDocument> {
   const loadingTask = pdfjsLib.getDocument({ data: buffer });
@@ -23,10 +12,101 @@ export async function loadPdf(buffer: ArrayBuffer): Promise<PdfDocument> {
 
 export function toFriendlyError(err: unknown): string {
   const name = err instanceof Error ? err.name : '';
-  if (name === 'PasswordException') return '암호가 있는 PDF는 열 수 없어요.';
-  if (name === 'InvalidPDFException') return 'PDF 파일이 손상되었거나 열 수 없어요.';
-  if (name === 'AbortException') return '열기를 취소했어요.';
-  return 'PDF를 열 수 없어요. 다른 PDF로 시도해주세요.';
+  if (name === 'PasswordException') return '암호가 걸린 PDF라 열 수 없어요.';
+  if (name === 'InvalidPDFException') return '책 파일을 열 수 없어요. 잠시 후 다시 시도해 주세요.';
+  if (name === 'AbortException') return '책을 여는 작업을 멈췄어요.';
+  if (name === 'NetworkError' || name === 'TypeError') {
+    return '책 파일을 불러오지 못했어요. 네트워크 연결을 확인해 주세요.';
+  }
+  return '책을 열지 못했어요. 잠시 후 다시 시도해 주세요.';
+}
+
+async function fetchPdfBuffer(
+  url: string,
+  onProgress?: (ratio: number | null) => void,
+): Promise<ArrayBuffer> {
+  const response = await fetch(url);
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!response.ok || contentType.includes('text/html')) {
+    const error = new Error(`PDF를 불러오지 못했어요 (HTTP ${response.status})`);
+    error.name = 'NetworkError';
+    throw error;
+  }
+  const total = Number(response.headers.get('content-length')) || 0;
+  if (!response.body || total === 0) {
+    onProgress?.(null);
+    return response.arrayBuffer();
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      received += value.byteLength;
+      onProgress?.(Math.min(1, received / total));
+    }
+  }
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged.buffer;
+}
+
+export interface LoadedBook {
+  doc: PdfDocument;
+  pageCount: number;
+  outline: OutlineItem[];
+}
+
+let bookPromise: Promise<LoadedBook> | null = null;
+let lastProgress: number | null = null;
+const progressListeners = new Set<(ratio: number | null) => void>();
+
+function emitProgress(ratio: number | null) {
+  lastProgress = ratio;
+  for (const listener of progressListeners) listener(ratio);
+}
+
+export function loadBookFromUrl(
+  url: string,
+  onProgress?: (ratio: number | null) => void,
+): Promise<LoadedBook> {
+  if (onProgress) {
+    progressListeners.add(onProgress);
+    onProgress(lastProgress);
+  }
+  if (!bookPromise) {
+    lastProgress = null;
+    bookPromise = (async () => {
+      const buffer = await fetchPdfBuffer(url, emitProgress);
+      const doc = await loadPdf(buffer);
+      let outline: OutlineItem[] = [];
+      try {
+        outline = await getOutline(doc);
+      } catch {
+        outline = [];
+      }
+      return { doc, pageCount: doc.numPages, outline };
+    })();
+    bookPromise = bookPromise.catch((err: unknown) => {
+      bookPromise = null;
+      lastProgress = null;
+      throw err;
+    });
+  }
+  const current = bookPromise;
+  if (onProgress) {
+    current
+      .finally(() => progressListeners.delete(onProgress))
+      .catch(() => undefined);
+  }
+  return current;
 }
 
 export interface PageSize {
