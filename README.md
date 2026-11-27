@@ -13,7 +13,7 @@ npm run dev
 
 ## 책 내용 바꾸기
 
-1. `public/ebook-v2.pdf` 를 새 PDF로 바꿔 주세요. 파일 이름을 바꾸면 `src/lib/bookInfo.ts` 의 `url` 도 함께 고쳐 주세요.
+1. `public/ebook-v2.pdf` 를 새 PDF로 바꿔 주세요. 파일 이름을 바꾸면 `src/lib/bookInfo.ts` 의 `url` 도 함께 고쳐 주세요. 같은 이름으로 내용만 바꿀 때는 `url` 뒤의 `?v=3` 숫자를 올려 주세요.
 2. `src/lib/bookInfo.ts` 에서 제목·지은이·기간·단체 이름을 고쳐 주세요.
 3. 표지와 뒷표지 문구, 브라우저 탭 제목, 설명도 함께 바뀌어요.
 
