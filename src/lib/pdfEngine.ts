@@ -121,24 +121,52 @@ export async function getPageSize(doc: PdfDocument, pageNumber: number): Promise
   return { width: viewport.width, height: viewport.height };
 }
 
-export async function renderPageToDataUrl(
-  doc: PdfDocument,
-  pageNumber: number,
-  scale: number,
-): Promise<string> {
-  const page = await doc.getPage(pageNumber);
-  const viewport = page.getViewport({ scale });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.floor(viewport.width));
-  canvas.height = Math.max(1, Math.floor(viewport.height));
-  await page.render({ canvas, viewport, background: '#ffffff' }).promise;
-  page.cleanup();
-  return canvas.toDataURL('image/jpeg', 0.9);
+export interface PageRenderTask {
+  promise: Promise<string>;
+  cancel: () => void;
 }
 
-export function renderScaleForZoom(zoom: number): number {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  return Math.min(Math.max(1.5 * zoom * dpr, 1.5), 4);
+/**
+ * Render a page so its bitmap is about `targetPixelWidth` wide.
+ * Pages in one PDF can differ in size (cover vs. content), so the scale is
+ * computed from the page's own viewport instead of a shared zoom factor.
+ * The caller can cancel a render that a newer page turn made pointless
+ * (used while scrubbing the progress bar).
+ */
+export function renderPageAtWidthTask(
+  doc: PdfDocument,
+  pageNumber: number,
+  targetPixelWidth: number,
+): PageRenderTask {
+  let renderTask: pdfjsLib.RenderTask | null = null;
+  let cancelled = false;
+
+  const promise = (async () => {
+    const page = await doc.getPage(pageNumber);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(Math.max(targetPixelWidth / Math.max(1, base.width), 0.5), 4);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.floor(viewport.width));
+    canvas.height = Math.max(1, Math.floor(viewport.height));
+    renderTask = page.render({ canvas, viewport, background: '#ffffff' });
+    await renderTask.promise;
+    page.cleanup();
+    if (cancelled) throw new Error('render-cancelled');
+    return canvas.toDataURL('image/jpeg', 0.9);
+  })();
+
+  return {
+    promise,
+    cancel: () => {
+      cancelled = true;
+      try {
+        renderTask?.cancel();
+      } catch {
+        // already finished
+      }
+    },
+  };
 }
 
 export interface OutlineItem {

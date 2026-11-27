@@ -1,12 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { PageFlip } from 'page-flip';
 import { BOOK } from '../lib/bookInfo';
 import {
   PageImageCache,
   getPageSize,
-  renderPageToDataUrl,
-  renderScaleForZoom,
+  renderPageAtWidthTask,
   type OutlineItem,
+  type PageRenderTask,
   type PdfDocument,
 } from '../lib/pdfEngine';
 import UpdateLogModal from './UpdateLogModal';
@@ -119,6 +127,13 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pageInput, setPageInput] = useState('');
   const [logOpen, setLogOpen] = useState(false);
+  const [scrubbing, setScrubbing] = useState(false);
+
+  const progressRef = useRef<HTMLDivElement | null>(null);
+  const draggingRef = useRef(false);
+  const scrubFrameRef = useRef<number | null>(null);
+  const scrubPageRef = useRef<number | null>(null);
+  const activeRenderRef = useRef<PageRenderTask | null>(null);
 
   const applyRendered = useCallback((flipIndex: number, url: string) => {
     const img = imgsRef.current[flipIndex];
@@ -151,8 +166,15 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
         let url = cacheRef.current.get(pdfPage);
         if (!url) {
           try {
-            url = await renderPageToDataUrl(doc, pdfPage, renderScaleForZoom(zoomRef.current));
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const targetWidth =
+              (dimsRef.current?.pageW ?? 420) * zoomRef.current * dpr * 1.15;
+            const task = renderPageAtWidthTask(doc, pdfPage, targetWidth);
+            activeRenderRef.current = task;
+            url = await task.promise;
+            activeRenderRef.current = null;
           } catch {
+            activeRenderRef.current = null;
             continue;
           }
           if (cancelledRef.current) return;
@@ -186,6 +208,99 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [processQueue],
   );
+
+  const jumpToPage = useCallback(
+    (page: number) => {
+      const flip = flipRef.current;
+      if (!flip) return;
+      const total = pageCountRef.current;
+      const target = clampPage(page, total);
+      if (currentIndexRef.current === target - 1) return;
+      // A render for the previous scrub position is now wasted work.
+      activeRenderRef.current?.cancel();
+      activeRenderRef.current = null;
+      flip.turnToPage(target - 1);
+      // Render the spread we just landed on before the surrounding pages.
+      const spread =
+        flip.getOrientation() === 'landscape' ? [target, target + 1] : [target];
+      const visible = spread.filter(
+        (p) => p >= 1 && p <= total && !cacheRef.current.has(p),
+      );
+      const keep = queueRef.current.filter(
+        (p) => !visible.includes(p) && Math.abs(p - target) <= 8,
+      );
+      const queue = queueRef.current;
+      if (visible.length > 0 || keep.length !== queue.length) {
+        queue.splice(0, queue.length, ...visible, ...keep);
+        if (visible.length > 0) void processQueue();
+      }
+    },
+    [processQueue],
+  );
+
+  const pageFromClientX = useCallback((clientX: number): number => {
+    const el = progressRef.current;
+    const total = pageCountRef.current;
+    if (!el || total <= 1) return 1;
+    const rail = el.querySelector<HTMLElement>('.progress-rail') ?? el;
+    const rect = rail.getBoundingClientRect();
+    const ratio = rect.width > 0 ? (clientX - rect.left) / rect.width : 0;
+    return clampPage(1 + Math.min(1, Math.max(0, ratio)) * (total - 1), total);
+  }, []);
+
+  const scrubTo = useCallback(
+    (clientX: number) => {
+      scrubPageRef.current = pageFromClientX(clientX);
+      if (scrubFrameRef.current !== null) return;
+      scrubFrameRef.current = window.requestAnimationFrame(() => {
+        scrubFrameRef.current = null;
+        if (scrubPageRef.current !== null) jumpToPage(scrubPageRef.current);
+      });
+    },
+    [jumpToPage, pageFromClientX],
+  );
+
+  const endScrub = useCallback(
+    (clientX?: number) => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      setScrubbing(false);
+      if (scrubFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrubFrameRef.current);
+        scrubFrameRef.current = null;
+      }
+      if (clientX !== undefined) jumpToPage(pageFromClientX(clientX));
+      scrubPageRef.current = null;
+    },
+    [jumpToPage, pageFromClientX],
+  );
+
+  const startScrub = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    draggingRef.current = true;
+    setScrubbing(true);
+    jumpToPage(pageFromClientX(e.clientX));
+  };
+
+  const moveScrub = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return;
+    scrubTo(e.clientX);
+  };
+
+  const stopScrub = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    endScrub(e.clientX);
+  };
+
+  const cancelScrub = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    endScrub();
+  };
 
   const computeDims = useCallback((): BookDims => {
     const stage = stageRef.current;
@@ -317,6 +432,8 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
     return () => {
       cancelledLocal = true;
       cancelledRef.current = true;
+      activeRenderRef.current?.cancel();
+      activeRenderRef.current = null;
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       window.removeEventListener('resize', onResize);
       if (flip) {
@@ -341,6 +458,8 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
       return;
     }
     cacheRef.current.clear();
+    activeRenderRef.current?.cancel();
+    activeRenderRef.current = null;
     enqueueAround(currentIndexRef.current);
     const frame = window.requestAnimationFrame(() => {
       const stage = stageRef.current;
@@ -578,8 +697,39 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
       </div>
 
       <footer className="viewer-bottom">
-        <div className="progress-track" aria-hidden="true">
-          <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
+        <div
+          className={`progress-track${scrubbing ? ' progress-track-active' : ''}`}
+          ref={progressRef}
+          role="slider"
+          tabIndex={0}
+          aria-label="페이지 이동"
+          aria-valuemin={1}
+          aria-valuemax={pageCount}
+          aria-valuenow={visiblePdfs.length > 0 ? Math.max(...visiblePdfs) : pageCount}
+          aria-valuetext={indicator}
+          title="끌어서 페이지를 넘기세요"
+          onPointerDown={startScrub}
+          onPointerMove={moveScrub}
+          onPointerUp={stopScrub}
+          onPointerCancel={cancelScrub}
+          onKeyDown={(e) => {
+            if (e.key === 'Home') {
+              e.preventDefault();
+              jumpToPage(1);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              jumpToPage(pageCount);
+            }
+          }}
+        >
+          <div className="progress-rail">
+            <div className="progress-fill" style={{ width: `${progress * 100}%` }} />
+          </div>
+          <span
+            className="progress-thumb"
+            aria-hidden="true"
+            style={{ left: `${progress * 100}%` }}
+          />
         </div>
         <div className="viewer-bottom-row">
           {flatOutline.length > 0 && (
@@ -620,7 +770,7 @@ export default function BookViewer({ doc, pageCount, outline }: BookViewerProps)
             </button>
           </form>
           <div className="viewer-bottom-end">
-            <p className="viewer-hint">좌우 화살표 키나 드래그로 넘겨요</p>
+            <p className="viewer-hint">화살표 키 · 책이나 아래 막대를 끌어서 넘겨요</p>
             <button
               type="button"
               className="btn btn-ghost btn-sm"
